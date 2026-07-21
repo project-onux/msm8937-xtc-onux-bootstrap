@@ -1,0 +1,34 @@
+# Generated build output
+out/
+
+# Local proprietary / extracted inputs
+prebuilt/
+
+# Local fs-layer content for the ramdisk
+minirootfs/*
+!minirootfs/README.md
+!minirootfs/default.prop
+!minirootfs/ueventd.rc
+!minirootfs/etc/
+!minirootfs/etc/device-mounts.conf
+!minirootfs/mnt/
+!minirootfs/mnt/.keep
+!minirootfs/sbin/
+!minirootfs/service.d/
+!minirootfs/service.d/001-load_ko.sh
+!minirootfs/system/
+!minirootfs/system/bin/
+!minirootfs/system/bin/rc.local
+!minirootfs/system/bin/wifi-dhcp-test
+!minirootfs/system/etc/
+!minirootfs/system/etc/.keep
+
+# WSL / editor / local clutter
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak

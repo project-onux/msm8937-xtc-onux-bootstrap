@@ -1,0 +1,90 @@
+#!/system/bin/busybox sh
+
+PATH=/system/bin:/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+IFACE="${1:-wlan0}"
+CONF="${WPA_CONF:-/etc/wpa_supplicant.conf}"
+PIDFILE="/run/wpa_supplicant-${IFACE}.pid"
+LEASE_SCRIPT="/tmp/udhcpc-${IFACE}.sh"
+
+log() {
+    echo "[wifi-dhcp-test] $*"
+}
+
+fail() {
+    log "$*"
+    exit 1
+}
+
+cat > "$LEASE_SCRIPT" <<'EOF'
+#!/system/bin/busybox sh
+BB=/system/bin/busybox
+RESOLV=/etc/resolv.conf
+
+case "$1" in
+    deconfig)
+        $BB ip addr flush dev "$interface"
+        $BB ip route del default dev "$interface" 2>/dev/null
+        ;;
+    renew|bound)
+        [ -n "$ip" ] || exit 1
+        $BB ip addr flush dev "$interface"
+        if [ -n "$subnet" ]; then
+            $BB ip addr add "$ip/$subnet" dev "$interface"
+        else
+            $BB ip addr add "$ip/24" dev "$interface"
+        fi
+        $BB ip link set "$interface" up
+        $BB ip route del default dev "$interface" 2>/dev/null
+        if [ -n "$router" ]; then
+            for gw in $router; do
+                $BB ip route add default via "$gw" dev "$interface" metric 0
+                break
+            done
+        fi
+        : > "$RESOLV"
+        if [ -n "$dns" ]; then
+            for ns in $dns; do
+                echo "nameserver $ns" >> "$RESOLV"
+            done
+        fi
+        ;;
+esac
+
+exit 0
+EOF
+chmod 0755 "$LEASE_SCRIPT" || fail "chmod $LEASE_SCRIPT failed"
+
+[ -f "$CONF" ] || fail "missing wpa_supplicant config: $CONF"
+
+log "bringing up $IFACE"
+ip link set "$IFACE" up || fail "ip link set $IFACE up failed"
+
+if [ -f "$PIDFILE" ]; then
+    old_pid="$(cat "$PIDFILE" 2>/dev/null)"
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+        log "wpa_supplicant already running pid=$old_pid"
+    else
+        rm -f "$PIDFILE"
+    fi
+fi
+
+if [ ! -f "$PIDFILE" ]; then
+    log "starting wpa_supplicant on $IFACE"
+    wpa_supplicant -B -P "$PIDFILE" -i "$IFACE" -c "$CONF" || fail "wpa_supplicant failed"
+fi
+
+log "running udhcpc on $IFACE"
+udhcpc -f -q -n -i "$IFACE" -s "$LEASE_SCRIPT"
+rc=$?
+log "udhcpc exit=$rc"
+
+if [ "$rc" -eq 0 ]; then
+    log "current addresses"
+    ip addr show dev "$IFACE"
+    log "current routes"
+    ip route show dev "$IFACE"
+fi
+
+exit "$rc"

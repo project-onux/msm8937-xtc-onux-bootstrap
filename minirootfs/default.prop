@@ -1,0 +1,9 @@
+ro.secure=0
+ro.adb.secure=0
+persist.adb.secure=0
+ro.debuggable=1
+ro.build.type=userdebug
+ro.build.tags=test-keys
+service.adb.root=1
+persist.sys.usb.config=adb
+persist.sys.xtc.adb_port=1
