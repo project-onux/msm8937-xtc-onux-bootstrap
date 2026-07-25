@@ -1,34 +1,55 @@
-# Generated build output
-out/
+# Build output
+/out/
+/.config
+/.config.old
+/include/config/
+/include/generated/
 
-# Local proprietary / extracted inputs
-prebuilt/
+# Downloaded images, archives, and dumps
+/alpine-rootfs*.tar.*
+/boot*.img
+/new-boot*.img
+/kdmesg*.img
+/last_kmsg*
+/ramdisk*.cpio
+/ramdisk*.cpio.*
+/header
+/kernel
+/kernel_dtb
 
-# Local fs-layer content for the ramdisk
-minirootfs/*
-!minirootfs/README.md
-!minirootfs/default.prop
-!minirootfs/ueventd.rc
-!minirootfs/etc/
-!minirootfs/etc/device-mounts.conf
-!minirootfs/mnt/
-!minirootfs/mnt/.keep
-!minirootfs/sbin/
-!minirootfs/service.d/
-!minirootfs/service.d/001-load_ko.sh
-!minirootfs/system/
-!minirootfs/system/bin/
-!minirootfs/system/bin/rc.local
-!minirootfs/system/bin/wifi-dhcp-test
-!minirootfs/system/etc/
-!minirootfs/system/etc/.keep
+# Local proprietary or extracted inputs
+/prebuilt/
 
-# WSL / editor / local clutter
+# Local tool state
+/.claude/
+
+# Packaged rootfs: keep source/config, ignore generated payloads
+/minirootfs/init
+/minirootfs/minirootfs_fs-layer*.tar.*
+/minirootfs/etc/firmware/
+/minirootfs/system/etc/firmware/
+/minirootfs/system/bin/busybox
+/minirootfs/system/bin/getprop
+/minirootfs/system/bin/setprop
+/minirootfs/system/bin/resetprop
+/minirootfs/system/bin/adbd
+/minirootfs/system/bin/ueventd
+/minirootfs/system/bin/su
+/minirootfs/system/bin/wcnss-bootstrap
+/minirootfs/system/bin/color
+/minirootfs/system/bin/onux-fbcon
+/minirootfs/system/bin/onux-audio-init
+
+# Editor and OS clutter
 *.swp
 *.swo
 *~
 .DS_Store
 Thumbs.db
+.idea/
+.vscode/
+compile_commands.json
 *.log
 *.tmp
 *.bak
+/scripts/kconfig/__pycache__/

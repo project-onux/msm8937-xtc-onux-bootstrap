@@ -18,12 +18,6 @@ $ueventdSrc = Join-Path $repoRoot "prebuilt\ueventd"
 $ueventdDst = Join-Path $rootfsDir "system\bin\ueventd"
 $ueventdRcSrc = Join-Path $repoRoot "prebuilt\ramdisk\ueventd.rc"
 $ueventdRcDst = Join-Path $rootfsDir "ueventd.rc"
-$initSrc = Join-Path $srcDir "init.cpp"
-$initDst = Join-Path $rootfsDir "init"
-$suSrc = Join-Path $srcDir "su.cpp"
-$suDst = Join-Path $rootfsDir "system\bin\su"
-$wcnssSrc = Join-Path $srcDir "wcnss-bootstrap.cpp"
-$wcnssDst = Join-Path $rootfsDir "system\bin\wcnss-bootstrap"
 $cpioPath = Join-Path $outDir "minirootfs-z8a-armv7.cpio"
 $gzipPath = "$cpioPath.gz"
 
@@ -121,7 +115,6 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 if (Test-Path (Join-Path $rootfsDir "bin")) { Remove-Item -Recurse -Force (Join-Path $rootfsDir "bin") }
 New-Item -ItemType Directory -Force -Path (Join-Path $rootfsDir "system") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $rootfsDir "system\\bin") | Out-Null
-New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
 $legacySbinFiles = @("busybox","getprop","setprop","resetprop","adbd","ueventd","su")
 foreach ($legacyName in $legacySbinFiles) {
     $legacyPath = Join-Path $rootfsDir ("sbin\" + $legacyName)
@@ -134,38 +127,6 @@ Copy-Item -Force $resetpropSrc $resetpropDst
 Copy-Item -Force $adbdSrc $adbdDst
 Copy-Item -Force $ueventdSrc $ueventdDst
 Copy-Item -Force $ueventdRcSrc $ueventdRcDst
-
-$busyboxApplets = @(
-    "sh","ash","bash","login","su","mount","umount","ls","cp","mv","rm","ln","mkdir","rmdir",
-    "cat","head","tail","more","less","wc","sort","uniq","cut","tr","sed","awk","grep","egrep",
-    "fgrep","xargs","find","stat","touch","chmod","chown","chroot","date","sleep","echo","printf",
-    "pwd","env","id","whoami","hostname","ps","kill","killall","top","free","df","du","dd","tar",
-    "gzip","gunzip","bzip2","xz","unzip","zcat","md5sum","sha1sum","sha256sum","base64","base32",
-    "vi","editor","ip","ifconfig","route","arp","ping","ping6","traceroute","netstat","ss",
-    "nslookup","wget","curl","telnet","httpd","ftpd","tftp","udhcpc","udhcpd","blkid","lsblk",
-    "fdisk","sfdisk","mkfs.ext2","mkfs.vfat","mke2fs","fsck","mountpoint","dmesg","logread",
-    "reboot","poweroff","halt","getty","mdev","syslogd","klogd","crond","crontab"
-)
-
-$linuxRepoRoot = "/mnt/" + $repoRoot.Substring(0,1).ToLower() + $repoRoot.Substring(2).Replace("\","/")
-$linuxInitSrc = "/mnt/" + $initSrc.Substring(0,1).ToLower() + $initSrc.Substring(2).Replace("\","/")
-$linuxInitDst = "/mnt/" + $initDst.Substring(0,1).ToLower() + $initDst.Substring(2).Replace("\","/")
-$linuxSuSrc = "/mnt/" + $suSrc.Substring(0,1).ToLower() + $suSrc.Substring(2).Replace("\","/")
-$linuxSuDst = "/mnt/" + $suDst.Substring(0,1).ToLower() + $suDst.Substring(2).Replace("\","/")
-$linuxWcnssSrc = "/mnt/" + $wcnssSrc.Substring(0,1).ToLower() + $wcnssSrc.Substring(2).Replace("\","/")
-$linuxWcnssDst = "/mnt/" + $wcnssDst.Substring(0,1).ToLower() + $wcnssDst.Substring(2).Replace("\","/")
-$compileCmd = "arm-linux-gnueabihf-g++ -static -Os -s -fno-exceptions -fno-rtti -o '$linuxInitDst' '$linuxInitSrc' && arm-linux-gnueabihf-g++ -static -Os -s -fno-exceptions -fno-rtti -o '$linuxSuDst' '$linuxSuSrc' && arm-linux-gnueabihf-g++ -static -Os -s -fno-exceptions -fno-rtti -o '$linuxWcnssDst' '$linuxWcnssSrc'"
-
-wsl -u root bash -lc $compileCmd
-if (-not (Test-Path $initDst)) {
-    throw "Failed to build $initDst"
-}
-if (-not (Test-Path $suDst)) {
-    throw "Failed to build $suDst"
-}
-if (-not (Test-Path $wcnssDst)) {
-    throw "Failed to build $wcnssDst"
-}
 
 if (Test-Path $cpioPath) { Remove-Item -Force $cpioPath }
 if (Test-Path $gzipPath) { Remove-Item -Force $gzipPath }
@@ -201,22 +162,21 @@ finally {
     $stream.Dispose()
 }
 
-$magiskbootCmd = Get-Command magiskboot.exe -ErrorAction SilentlyContinue
-
-if ($magiskbootCmd) {
-    # TEMP: busybox applet symlinks disabled to isolate KernelPanic.
-    if ($false) {
-        $lnArgs = @("cpio", $cpioPath)
-        foreach ($applet in $busyboxApplets) {
-            $lnArgs += @("ln busybox system/bin/$applet")
-        }
-        & $magiskbootCmd.Source @lnArgs | Out-Host
+if (Test-Path $gzipPath) { Remove-Item -Force $gzipPath }
+$input = [System.IO.File]::OpenRead($cpioPath)
+$output = [System.IO.File]::Create($gzipPath)
+try {
+    $gzip = New-Object System.IO.Compression.GzipStream($output, [System.IO.Compression.CompressionLevel]::Optimal)
+    try {
+        $input.CopyTo($gzip)
     }
-
-    & $magiskbootCmd.Source compress=gzip $cpioPath $gzipPath | Out-Host
+    finally {
+        $gzip.Dispose()
+    }
 }
-else {
-    throw "magiskboot.exe is required to create $gzipPath."
+finally {
+    $input.Dispose()
+    $output.Dispose()
 }
 
 Write-Host "Built $cpioPath"

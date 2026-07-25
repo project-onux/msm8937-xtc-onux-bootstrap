@@ -1,0 +1,64 @@
+menu "Onux Bootstrap"
+
+config SU
+    bool "Enable built-in SU server and client"
+    default y
+    help
+      Build and install the custom su client, and start the in-ramdisk
+      SU server from /init.
+
+config PREMOUNT
+    string "Early mount sequence"
+    default "mount,ro,/dev/block/mmcblk0p1,/firmware,vfat,shortname=lower,uid=0,gid=0,dmask=0022,fmask=0133;mount,ro,/dev/block/mmcblk0p12,/dsp,ext4,;mount,rw,/dev/block/mmcblk0p38,/persist,ext4,;mount,rw,/dev/block/mmcblk0p57,/data,ext4,"
+    help
+      Semicolon-separated list of early mount operations.
+      Syntax:
+        mount,<ro|rw>,<source>,<target>[,<fstype>[,<options>]]
+      If <fstype> is omitted, /firmware defaults to vfat and the rest default
+      to ext4.
+
+config MOUNT
+    bool "Enable /data/onux bind mounts"
+    default y
+    help
+      Bind-mount the configured Onux root directory into /bin, /sbin, /etc,
+      /opt, /lib, /usr, /var, /root, and /home after /data is mounted.
+
+config MOUNT_DIR
+    string "Onux bind-mount source directory"
+    default "/data/onux"
+    help
+      Base directory whose subdirectories are bind-mounted into the live root.
+
+config TIMED
+    bool "Enable RTC offset restore daemon"
+    default y
+    help
+      Restore wall clock time from the PM660 RTC and keep persisting a local
+      RTC offset in the background.
+
+config TTY
+    bool "Enable user-space framebuffer terminal"
+    default y
+    help
+      Build and install onux-fbcon, a static VT100-style framebuffer
+      terminal with an 8x16 font. PID 1 starts it as a daemon that
+      survives the real-init handoff so the watch screen becomes a
+      usable text console.
+
+config AUDIO_INIT
+    bool "Enable ALSA mixer bootstrap"
+    default y
+    help
+      Build and install onux-audio-init. It waits for the ALSA control
+      device and applies the verified mixer routes for AW882xx speaker
+      playback and DMIC1 capture without depending on tinymix.
+
+config INIT
+    string "Real init handoff order"
+    default "/sbin/init,/bin/init"
+    help
+      Comma-separated list of init paths to try for handoff.
+      Leave empty to keep the custom minirootfs /init as PID 1 indefinitely.
+
+endmenu
