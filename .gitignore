@@ -23,6 +23,10 @@
 # Local tool state
 /.claude/
 
+# Legacy PowerShell packaging scripts
+/tools/build-minirootfs.ps1
+/tools/repack-minirootfs-boot.ps1
+
 # Packaged rootfs: keep source/config, ignore generated payloads
 /minirootfs/init
 /minirootfs/minirootfs_fs-layer*.tar.*
