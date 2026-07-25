@@ -12,25 +12,26 @@ Target device profile:
 - Vendor partition: `/dev/block/mmcblk0p36`
 - Userdata partition: `/dev/block/mmcblk0p57`
 
-This rootfs is a small rescue/initramfs environment for the connected device. It uses the device's own Magisk static BusyBox binary as `/bin/busybox`, builds a static C++ `/init` with the WSL cross compiler, mounts the Android partitions that are useful for inspection, and drops into a shell on the kernel console.
+This rootfs is a small rescue/initramfs environment for the connected device. It uses the device's own Magisk static BusyBox binary as `/bin/busybox`, builds a static C++ `/init` with the cross compiler, mounts the Android partitions that are useful for inspection, and drops into a shell on the kernel console.
 
-Build:
+Build and package from the repository root with the supported Makefile flow:
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\build-minirootfs.ps1
+```sh
+make install
 ```
 
-Repack boot image with this ramdisk:
+Important outputs:
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\repack-minirootfs-boot.ps1
+```text
+out/minirootfs-z8a-armv7.cpio
+out/minirootfs-z8a-armv7.cpio.gz
+out/new-boot.img
 ```
 
-Flash after verifying the output image:
+Flash or boot only after verifying the output image:
 
 ```powershell
-adb push .\out\boot-minirootfs-z8a.img /data/local/tmp/
-adb shell su -c 'dd if=/data/local/tmp/boot-minirootfs-z8a.img of=/dev/block/mmcblk0p32'
+fastboot.exe boot out/new-boot.img
 ```
 
-The shell is opened on `ttyMSM0`. If you need `adbd` inside the ramdisk, add a compatible static `adbd` binary and start it from `rc.local`.
+The shell is opened on `ttyMSM0`. If you need `adbd` inside the ramdisk, ensure the matching prebuilt binary is present under `prebuilt/ramdisk/sbin/adbd` so the Makefile can install it into the packaged rootfs.

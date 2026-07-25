@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/rtc.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
@@ -17,13 +18,17 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "generated/autoconf.h"
 
 namespace {
 
@@ -48,6 +53,12 @@ constexpr uint32_t kSuProtocolVersion = 1;
 constexpr uint32_t kSuFlagCommand = 1u << 0;
 constexpr uint32_t kSuFlagInteractive = 1u << 1;
 constexpr uint32_t kSuMaxCommandLength = 4096;
+constexpr const char* kTimeStatePersistPath = "/persist/onux/time-offset";
+constexpr const char* kTimeStateVarPath = "/var/lib/onux/time-offset";
+constexpr int64_t kMinValidWallTimeMs = 1577836800000LL;  // 2020-01-01 UTC
+constexpr int64_t kMaxValidWallTimeMs = 4102444800000LL;  // 2100-01-01 UTC
+constexpr int64_t kManualTimeJumpMs = 500;
+volatile sig_atomic_t g_timed_stop = 0;
 
 void log_line(const char* level, const char* fmt, ...) {
     char msg[768];
@@ -682,36 +693,15 @@ bool bind_mount_dir(const char* source, const char* target, mode_t mode) {
         log_warn("bind mount %s on %s failed: %s", source, target, strerror(errno));
         return false;
     }
+    if (mount(nullptr, target, nullptr, MS_BIND | MS_REMOUNT, nullptr) == -1) {
+        log_warn("bind remount %s failed: %s", target, strerror(errno));
+        return false;
+    }
 
     ensure_path_mode(target, mode);
     ensure_path_owner(target, 0, 0);
     log_info("bind mounted %s on %s", source, target);
     return true;
-}
-
-void mount_stock_support_partitions() {
-    struct SupportPartition {
-        const char* block;
-        const char* mountpoint;
-        const char* fstype;
-        unsigned long flags;
-        const char* options;
-    };
-
-    const SupportPartition partitions[] = {
-        {"/dev/block/mmcblk0p1", "/firmware", "vfat", MS_RDONLY | MS_NOSUID | MS_NODEV,
-         "shortname=lower,uid=0,gid=0,dmask=0022,fmask=0133"},
-        {"/dev/block/mmcblk0p12", "/dsp", "ext4", MS_RDONLY | MS_NOSUID | MS_NODEV, ""},
-        {"/dev/block/mmcblk0p38", "/persist", "ext4", MS_NOSUID | MS_NODEV | MS_NOATIME, ""},
-    };
-
-    for (const auto& item : partitions) {
-        if (!wait_for_path(item.block, 100, 100000)) {
-            log_warn("support block node %s not ready", item.block);
-            continue;
-        }
-        mount_partition(item.block, item.mountpoint, item.fstype, item.flags, item.options);
-    }
 }
 
 void expose_ramdisk_firmware() {
@@ -738,37 +728,532 @@ void expose_ramdisk_firmware() {
     log_info("exposed ramdisk firmware at %s", target);
 }
 
+char* trim_token(char* text) {
+    if (!text) {
+        return text;
+    }
+    while (*text == ' ' || *text == '\t' || *text == '\n' || *text == '\r') {
+        ++text;
+    }
+    char* end = text + strlen(text);
+    while (end > text && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n' || end[-1] == '\r')) {
+        --end;
+    }
+    *end = 0;
+    return text;
+}
+
+size_t split_list(char* text, char delimiter, char* parts[], size_t max_parts) {
+    size_t count = 0;
+    char* cursor = text;
+    while (cursor && *cursor && count < max_parts) {
+        parts[count++] = trim_token(cursor);
+        char* sep = strchr(cursor, delimiter);
+        if (!sep) {
+            break;
+        }
+        *sep = 0;
+        cursor = sep + 1;
+    }
+    return count;
+}
+
+const char* infer_mount_fstype(const char* target) {
+    if (strcmp(target, "/firmware") == 0) {
+        return "vfat";
+    }
+    return "ext4";
+}
+
+void mount_configured_premounts() {
+    constexpr const char* kPremountConfig = CONFIG_PREMOUNT;
+    if (kPremountConfig[0] == 0) {
+        log_info("premount config empty, skipping");
+        return;
+    }
+
+    char config[1024];
+    strncpy(config, kPremountConfig, sizeof(config) - 1);
+    config[sizeof(config) - 1] = 0;
+
+    char* entries[32] = {};
+    size_t entry_count = split_list(config, ';', entries, 32);
+    for (size_t i = 0; i < entry_count; ++i) {
+        if (!entries[i] || entries[i][0] == 0) {
+            continue;
+        }
+
+        char entry[512];
+        strncpy(entry, entries[i], sizeof(entry) - 1);
+        entry[sizeof(entry) - 1] = 0;
+
+        char* fields[6] = {};
+        size_t field_count = split_list(entry, ',', fields, 6);
+        if (field_count < 4) {
+            log_warn("invalid premount entry: %s", entries[i]);
+            continue;
+        }
+
+        const char* action = fields[0];
+        const char* mode = fields[1];
+        const char* source = fields[2];
+        const char* target = fields[3];
+        const char* fstype = field_count >= 5 && fields[4][0] != 0 ? fields[4] : infer_mount_fstype(target);
+        char options_buf[256] = {};
+        const char* options = "";
+        if (field_count >= 6) {
+            size_t offset = 0;
+            for (size_t j = 5; j < field_count && offset + 1 < sizeof(options_buf); ++j) {
+                if (j > 5 && offset + 1 < sizeof(options_buf)) {
+                    options_buf[offset++] = ',';
+                }
+                size_t len = strlen(fields[j]);
+                if (len >= sizeof(options_buf) - offset) {
+                    len = sizeof(options_buf) - offset - 1;
+                }
+                memcpy(options_buf + offset, fields[j], len);
+                offset += len;
+                options_buf[offset] = 0;
+            }
+            options = options_buf;
+        }
+
+        if (strcmp(action, "mount") != 0) {
+            log_warn("unsupported premount action %s", action);
+            continue;
+        }
+
+        bool readonly = strcmp(mode, "ro") == 0;
+        if (!readonly && strcmp(mode, "rw") != 0) {
+            log_warn("invalid premount mode %s", mode);
+            continue;
+        }
+
+        if (strncmp(source, "/dev/", 5) == 0 && !wait_for_path(source, 100, 100000)) {
+            log_warn("premount source %s not ready", source);
+            continue;
+        }
+
+        unsigned long flags = (readonly ? MS_RDONLY : 0) | MS_NODEV;
+        if (strcmp(target, "/persist") == 0) {
+            flags |= MS_NOATIME;
+        }
+        mount_partition(source, target, fstype, flags, options);
+    }
+}
+
 void mount_onux_dirs_if_available() {
+    if (!CONFIG_MOUNT) {
+        log_info("CONFIG_MOUNT disabled, skip Onux bind mounts");
+        return;
+    }
+
     if (!is_mountpoint_ready("/data")) {
         log_warn("/data not mounted, skip /data/onux dirs");
         return;
     }
 
-    ensure_dir("/data/onux", 0755);
-    ensure_path_mode("/data/onux", 0755);
-    ensure_path_owner("/data/onux", 0, 0);
+    constexpr const char* kMountDir = CONFIG_MOUNT_DIR;
+    ensure_dir(kMountDir, 0755);
+    ensure_path_mode(kMountDir, 0755);
+    ensure_path_owner(kMountDir, 0, 0);
 
     struct ImageMount {
-        const char* image;
+        const char* suffix;
         const char* mountpoint;
         mode_t mode;
     };
 
     const ImageMount images[] = {
-        {"/data/onux/bin", "/bin", 0755},
-        {"/data/onux/sbin", "/sbin", 0755},
-        {"/data/onux/etc", "/etc", 0755},
-        {"/data/onux/opt", "/opt", 0755},
-        {"/data/onux/lib", "/lib", 0755},
-        {"/data/onux/usr", "/usr", 0755},
-        {"/data/onux/var", "/var", 0755},
-        {"/data/onux/root", "/root", 0700},
-        {"/data/onux/home", "/home", 0755},
+        {"/bin", "/bin", 0755},
+        {"/sbin", "/sbin", 0755},
+        {"/etc", "/etc", 0755},
+        {"/opt", "/opt", 0755},
+        {"/lib", "/lib", 0755},
+        {"/usr", "/usr", 0755},
+        {"/var", "/var", 0755},
+        {"/root", "/root", 0700},
+        {"/home", "/home", 0755},
     };
 
     for (const auto& item : images) {
-        bind_mount_dir(item.image, item.mountpoint, item.mode);
+        char source[PATH_MAX];
+        snprintf(source, sizeof(source), "%s%s", kMountDir, item.suffix);
+        bind_mount_dir(source, item.mountpoint, item.mode);
     }
+}
+
+bool parse_int64(const char* text, int64_t* value) {
+    if (!text || !value) {
+        return false;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    long long parsed = strtoll(text, &end, 10);
+    if (errno != 0 || end == text) {
+        return false;
+    }
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
+        ++end;
+    }
+    if (*end != 0) {
+        return false;
+    }
+
+    *value = static_cast<int64_t>(parsed);
+    return true;
+}
+
+int64_t days_from_civil(int year, unsigned month, unsigned day) {
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned year_of_era = static_cast<unsigned>(year - era * 400);
+    const unsigned adjusted_month = month > 2 ? month - 3 : month + 9;
+    const unsigned day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    const unsigned day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(day_of_era) - 719468;
+}
+
+bool rtc_time_to_millis(const struct rtc_time& rtc, int64_t* millis) {
+    const int year = rtc.tm_year + 1900;
+    const unsigned month = static_cast<unsigned>(rtc.tm_mon + 1);
+    const unsigned day = static_cast<unsigned>(rtc.tm_mday);
+    if (year < 1970 || year > 2200 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        rtc.tm_hour < 0 || rtc.tm_hour > 23 || rtc.tm_min < 0 || rtc.tm_min > 59 ||
+        rtc.tm_sec < 0 || rtc.tm_sec > 60) {
+        return false;
+    }
+
+    int64_t seconds = days_from_civil(year, month, day) * 86400;
+    seconds += static_cast<int64_t>(rtc.tm_hour) * 3600;
+    seconds += static_cast<int64_t>(rtc.tm_min) * 60;
+    seconds += rtc.tm_sec;
+    *millis = seconds * 1000;
+    return true;
+}
+
+bool read_rtc_millis(int64_t* millis) {
+    char value[64] = {};
+    if (read_line("/sys/class/rtc/rtc0/since_epoch", value, sizeof(value))) {
+        int64_t seconds = 0;
+        if (parse_int64(value, &seconds) && seconds >= 0 &&
+            seconds <= INT64_MAX / 1000) {
+            *millis = seconds * 1000;
+            return true;
+        }
+    }
+
+    int fd = open("/dev/rtc0", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct rtc_time rtc {};
+    int rc = ioctl(fd, RTC_RD_TIME, &rtc);
+    close(fd);
+    return rc == 0 && rtc_time_to_millis(rtc, millis);
+}
+
+bool read_clock_millis(clockid_t clock_id, int64_t* millis) {
+    struct timespec now {};
+    if (clock_gettime(clock_id, &now) == -1) {
+        return false;
+    }
+    *millis = static_cast<int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+    return true;
+}
+
+bool wall_time_valid(int64_t millis) {
+    return millis >= kMinValidWallTimeMs && millis < kMaxValidWallTimeMs;
+}
+
+bool add_offset_checked(int64_t rtc_millis, int64_t offset_millis, int64_t* wall_millis) {
+    if ((offset_millis > 0 && rtc_millis > INT64_MAX - offset_millis) ||
+        (offset_millis < 0 && rtc_millis < INT64_MIN - offset_millis)) {
+        return false;
+    }
+    *wall_millis = rtc_millis + offset_millis;
+    return wall_time_valid(*wall_millis);
+}
+
+bool read_onux_time_offset(const char* path, int64_t* offset_millis) {
+    char line[128] = {};
+    if (!read_line(path, line, sizeof(line))) {
+        return false;
+    }
+
+    static const char kPrefix[] = "ONUX_TIME_OFFSET_V1 ";
+    if (strncmp(line, kPrefix, sizeof(kPrefix) - 1) != 0) {
+        return false;
+    }
+    return parse_int64(line + sizeof(kPrefix) - 1, offset_millis);
+}
+
+bool read_android_ats_offset(const char* path, int64_t* offset_millis) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+
+    uint8_t bytes[8] = {};
+    bool ok = read_full(fd, bytes, sizeof(bytes));
+    close(fd);
+    if (!ok) {
+        return false;
+    }
+
+    uint64_t raw = 0;
+    for (size_t i = 0; i < sizeof(bytes); ++i) {
+        raw |= static_cast<uint64_t>(bytes[i]) << (i * 8);
+    }
+    *offset_millis = static_cast<int64_t>(raw);
+    return true;
+}
+
+bool atomic_write_time_offset(const char* path, int64_t offset_millis) {
+    char temp_path[PATH_MAX] = {};
+    if (snprintf(temp_path, sizeof(temp_path), "%s.tmp.%d", path, getpid()) >=
+        static_cast<int>(sizeof(temp_path))) {
+        return false;
+    }
+
+    int fd = open(temp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        log_warn("timed create %s failed: %s", temp_path, strerror(errno));
+        return false;
+    }
+
+    char state[96] = {};
+    int length = snprintf(state, sizeof(state), "ONUX_TIME_OFFSET_V1 %lld\n",
+                          static_cast<long long>(offset_millis));
+    bool ok = length > 0 && length < static_cast<int>(sizeof(state)) &&
+              write_full(fd, state, static_cast<size_t>(length));
+    if (ok && fchmod(fd, 0600) == -1) {
+        ok = false;
+    }
+    if (ok && fchown(fd, 0, 0) == -1) {
+        ok = false;
+    }
+    if (ok && fsync(fd) == -1) {
+        ok = false;
+    }
+    close(fd);
+
+    if (!ok || rename(temp_path, path) == -1) {
+        log_warn("timed save %s failed: %s", path, strerror(errno));
+        unlink(temp_path);
+        return false;
+    }
+
+    char directory[PATH_MAX] = {};
+    strncpy(directory, path, sizeof(directory) - 1);
+    char* slash = strrchr(directory, '/');
+    if (slash) {
+        if (slash == directory) {
+            slash[1] = 0;
+        } else {
+            *slash = 0;
+        }
+        int dir_fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir_fd >= 0) {
+            fsync(dir_fd);
+            close(dir_fd);
+        }
+    }
+    return true;
+}
+
+bool save_onux_time_offset(int64_t offset_millis) {
+    bool saved = false;
+    if (is_mountpoint_ready("/persist")) {
+        ensure_dir("/persist/onux", 0755);
+        ensure_path_mode("/persist/onux", 0755);
+        ensure_path_owner("/persist/onux", 0, 0);
+        saved |= atomic_write_time_offset(kTimeStatePersistPath, offset_millis);
+    }
+    if (is_mountpoint_ready("/var")) {
+        ensure_dir("/var/lib", 0755);
+        ensure_dir("/var/lib/onux", 0755);
+        ensure_path_mode("/var/lib/onux", 0755);
+        ensure_path_owner("/var/lib/onux", 0, 0);
+        saved |= atomic_write_time_offset(kTimeStateVarPath, offset_millis);
+    }
+    return saved;
+}
+
+bool load_wall_offset(int64_t rtc_millis, int64_t* offset_millis,
+                      const char** source, bool* imported_android_state) {
+    struct OffsetSource {
+        const char* path;
+        bool android_binary;
+    };
+    static const OffsetSource kSources[] = {
+        {kTimeStatePersistPath, false},
+        {kTimeStateVarPath, false},
+        {"/persist/time/ats_1", true},
+        {"/data/time/ats_1", true},
+    };
+
+    for (const auto& candidate : kSources) {
+        int64_t candidate_offset = 0;
+        bool read_ok = candidate.android_binary
+            ? read_android_ats_offset(candidate.path, &candidate_offset)
+            : read_onux_time_offset(candidate.path, &candidate_offset);
+        int64_t candidate_wall = 0;
+        if (!read_ok || !add_offset_checked(rtc_millis, candidate_offset, &candidate_wall)) {
+            continue;
+        }
+        *offset_millis = candidate_offset;
+        *source = candidate.path;
+        *imported_android_state = candidate.android_binary;
+        return true;
+    }
+    return false;
+}
+
+bool set_wall_clock_millis(int64_t wall_millis) {
+    struct timespec value {};
+    value.tv_sec = static_cast<time_t>(wall_millis / 1000);
+    value.tv_nsec = static_cast<long>((wall_millis % 1000) * 1000000);
+    return clock_settime(CLOCK_REALTIME, &value) == 0;
+}
+
+bool restore_wall_clock_from_rtc(int64_t* restored_offset) {
+    int64_t rtc_millis = 0;
+    if (!read_rtc_millis(&rtc_millis)) {
+        log_warn("timed unable to read rtc0");
+        return false;
+    }
+
+    int64_t offset_millis = 0;
+    int64_t wall_millis = 0;
+    const char* source = nullptr;
+    bool imported_android_state = false;
+    if (!load_wall_offset(rtc_millis, &offset_millis, &source, &imported_android_state) ||
+        !add_offset_checked(rtc_millis, offset_millis, &wall_millis)) {
+        log_warn("timed no valid persistent RTC offset; waiting for manual date");
+        return false;
+    }
+
+    if (!set_wall_clock_millis(wall_millis)) {
+        log_warn("timed clock_settime failed: %s", strerror(errno));
+        return false;
+    }
+
+    *restored_offset = offset_millis;
+    log_info("timed restored wall clock: rtc_ms=%lld offset_ms=%lld source=%s wall_ms=%lld",
+             static_cast<long long>(rtc_millis), static_cast<long long>(offset_millis),
+             source, static_cast<long long>(wall_millis));
+    if (imported_android_state) {
+        log_info("timed using Android ats_1 as RTC offset");
+    }
+    return true;
+}
+
+void timed_signal_handler(int) {
+    g_timed_stop = 1;
+}
+
+bool persist_current_wall_offset(const char* reason) {
+    int64_t rtc_millis = 0;
+    int64_t wall_millis = 0;
+    if (!read_rtc_millis(&rtc_millis) || !read_clock_millis(CLOCK_REALTIME, &wall_millis) ||
+        !wall_time_valid(wall_millis)) {
+        return false;
+    }
+
+    int64_t offset_millis = wall_millis - rtc_millis;
+    if (!save_onux_time_offset(offset_millis)) {
+        return false;
+    }
+    log_info("timed saved RTC offset after %s: rtc_ms=%lld wall_ms=%lld offset_ms=%lld",
+             reason, static_cast<long long>(rtc_millis), static_cast<long long>(wall_millis),
+             static_cast<long long>(offset_millis));
+    return true;
+}
+
+void run_onux_timed(bool wall_clock_restored) {
+    prctl(PR_SET_NAME, "onux-timed", 0, 0, 0);
+    signal(SIGTERM, timed_signal_handler);
+    signal(SIGINT, timed_signal_handler);
+    signal(SIGHUP, timed_signal_handler);
+
+    int64_t baseline_wall = 0;
+    int64_t baseline_boot = 0;
+    bool baseline_valid = wall_clock_restored &&
+        read_clock_millis(CLOCK_REALTIME, &baseline_wall) &&
+        read_clock_millis(CLOCK_BOOTTIME, &baseline_boot) && wall_time_valid(baseline_wall);
+
+    log_info("timed daemon started, restored=%d", wall_clock_restored ? 1 : 0);
+    while (!g_timed_stop) {
+        struct timespec delay {2, 0};
+        while (!g_timed_stop && nanosleep(&delay, &delay) == -1 && errno == EINTR) {
+        }
+        if (g_timed_stop) {
+            break;
+        }
+
+        int64_t wall_millis = 0;
+        int64_t boot_millis = 0;
+        if (!read_clock_millis(CLOCK_REALTIME, &wall_millis) ||
+            !read_clock_millis(CLOCK_BOOTTIME, &boot_millis) ||
+            !wall_time_valid(wall_millis)) {
+            continue;
+        }
+
+        if (!baseline_valid) {
+            if (persist_current_wall_offset("first valid manual time")) {
+                baseline_wall = wall_millis;
+                baseline_boot = boot_millis;
+                baseline_valid = true;
+            }
+            continue;
+        }
+
+        int64_t expected_elapsed = boot_millis - baseline_boot;
+        int64_t actual_elapsed = wall_millis - baseline_wall;
+        int64_t jump = actual_elapsed - expected_elapsed;
+        if (jump <= -kManualTimeJumpMs || jump >= kManualTimeJumpMs) {
+            persist_current_wall_offset("manual clock change");
+            baseline_wall = wall_millis;
+            baseline_boot = boot_millis;
+        }
+    }
+
+    if (baseline_valid) {
+        int64_t wall_millis = 0;
+        int64_t boot_millis = 0;
+        if (read_clock_millis(CLOCK_REALTIME, &wall_millis) &&
+            read_clock_millis(CLOCK_BOOTTIME, &boot_millis)) {
+            int64_t jump = (wall_millis - baseline_wall) - (boot_millis - baseline_boot);
+            if (jump <= -kManualTimeJumpMs || jump >= kManualTimeJumpMs) {
+                persist_current_wall_offset("shutdown clock change");
+            }
+        }
+    }
+    log_info("timed daemon exiting");
+    _exit(0);
+}
+
+void start_onux_timed() {
+    if (!CONFIG_TIMED) {
+        log_info("CONFIG_TIMED disabled, skip timed daemon");
+        return;
+    }
+
+    int64_t restored_offset = 0;
+    bool restored = restore_wall_clock_from_rtc(&restored_offset);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        log_err("fork timed failed: %s", strerror(errno));
+        return;
+    }
+    if (pid == 0) {
+        run_onux_timed(restored);
+    }
+    log_info("timed daemon pid=%d", pid);
 }
 
 void run_busybox_once(char* const argv[], const char* tag) {
@@ -881,10 +1366,14 @@ void fix_core_fs_permissions() {
         {"/dev/null", 0666, 0, 0},
         {"/dev/ptmx", 0666, 0, 0},
         {"/dev/random", 0666, 0, 0},
+        {"/dev/rtc0", 0640, 1000, 1000},
         {"/dev/tty", 0666, 0, 0},
         {"/dev/tty0", 0660, 0, 1000},
         {"/dev/ttyMSM0", 0600, 1002, 1002},
         {"/dev/urandom", 0666, 0, 0},
+        {"/dev/graphics", 0755, 0, 0},
+        {"/dev/graphics/fb0", 0660, 0, 1000},
+        {"/dev/snd", 0755, 0, 0},
         {"/proc", 0555, 0, 0},
         {"/proc/sys", 0555, 0, 0},
         {"/proc/sys/kernel", 0555, 0, 0},
@@ -904,6 +1393,14 @@ void fix_core_fs_permissions() {
         wait_and_fix_path_metadata(kCorePaths[i].path, kCorePaths[i].mode,
                                    kCorePaths[i].uid, kCorePaths[i].gid,
                                    50, 100000);
+    }
+
+    if (path_exists("/dev/rtc0")) {
+        symlink_force("/dev/rtc0", "/dev/rtc");
+    }
+
+    if (path_exists("/dev/graphics/fb0")) {
+        symlink_force("/dev/graphics/fb0", "/dev/fb0");
     }
 
     log_info("core /dev /proc /sys permissions repaired");
@@ -1227,49 +1724,13 @@ void start_usb_stack() {
     log_info("usb stack pid=%d", pid);
 }
 
-void install_busybox_applets() {
-    static const char* kApplets[] = {
-        "sh","ash","bash","login","mount","umount","ls","cp","mv","rm","ln",
-        "mkdir","rmdir","cat","head","tail","more","less","wc","sort","uniq",
-        "cut","tr","sed","awk","grep","egrep","fgrep","xargs","find","stat",
-        "touch","chmod","chown","chroot","date","sleep","echo","printf","pwd",
-        "env","id","whoami","hostname","ps","kill","killall","top","free","df",
-        "du","dd","tar","gzip","gunzip","bzip2","xz","unzip","zcat","md5sum",
-        "sha1sum","sha256sum","base64","base32","vi","editor","ip","ifconfig",
-        "route","arp","ping","ping6","traceroute","netstat","ss","nslookup",
-        "wget","curl","telnet","httpd","ftpd","tftp","udhcpc","udhcpd","blkid",
-        "lsblk","fdisk","sfdisk","mkfs.ext2","mkfs.vfat","mke2fs","fsck",
-        "mountpoint","dmesg","logread","reboot","poweroff","halt","getty",
-        "mdev","syslogd","klogd","crond","crontab",
-        nullptr
-    };
-
-    struct stat st {};
-    if (stat("/system/bin/busybox", &st) != 0) {
-        log_warn("busybox not found at /system/bin/busybox, skip applet symlinks");
-        return;
+void install_busybox_shell_link() {
+    if (symlink_force("/system/bin/busybox", "/system/bin/sh")) {
+        log_info("installed /system/bin/sh -> /system/bin/busybox");
     }
-
-    int ok = 0;
-    for (size_t i = 0; kApplets[i] != nullptr; ++i) {
-        char linkpath[64];
-        snprintf(linkpath, sizeof(linkpath), "/system/bin/%s", kApplets[i]);
-        if (symlink_force("busybox", linkpath)) {
-            ++ok;
-        }
-    }
-    log_info("installed %d/%zu busybox applet symlinks in /system/bin", ok,
-             [&]{ size_t n = 0; while (kApplets[n]) ++n; return n; }());
 }
 
 void clear_screen_before_handoff() {
-    const char* backlight_paths[] = {
-        "/sys/class/leds/lcd-backlight/brightness",
-        "/sys/class/backlight/panel0-backlight/brightness",
-        "/sys/class/backlight/backlight/brightness",
-        nullptr
-    };
-
     const char* fb_paths[] = {"/dev/graphics/fb0", "/dev/fb0", nullptr};
     for (size_t i = 0; fb_paths[i] != nullptr; ++i) {
         const char* path = fb_paths[i];
@@ -1307,36 +1768,38 @@ void clear_screen_before_handoff() {
         memset(map, 0, length);
         msync(map, length, MS_SYNC);
         munmap(map, length);
-        ioctl(fd, FBIOBLANK, FB_BLANK_POWERDOWN);
         close(fd);
-        for (size_t j = 0; backlight_paths[j] != nullptr; ++j) {
-            write_file(backlight_paths[j], "0");
-        }
-        log_info("screen cleared and powered down via %s", path);
+        log_info("screen cleared via %s", path);
         return;
     }
 
-    write_file("/sys/class/graphics/fb0/blank", "4");
-    for (size_t j = 0; backlight_paths[j] != nullptr; ++j) {
-        write_file(backlight_paths[j], "0");
-    }
-    log_info("screen powerdown fallback via fb0 blank");
+    log_warn("screen clear skipped: no framebuffer available");
 }
 
 void try_exec_real_init() {
-    const char* candidates[] = {
-        "/sbin/init",
-        "/bin/init",
-        "/system/bin/init",
-        nullptr
-    };
+    constexpr const char* kInitConfig = CONFIG_INIT;
+    if (kInitConfig[0] == 0) {
+        log_info("CONFIG_INIT empty, keeping minirootfs init alive");
+        return;
+    }
 
-    for (size_t i = 0; candidates[i] != nullptr; ++i) {
+    char config[512];
+    strncpy(config, kInitConfig, sizeof(config) - 1);
+    config[sizeof(config) - 1] = 0;
+
+    char* candidates[16] = {};
+    size_t candidate_count = split_list(config, ',', candidates, 16);
+    for (size_t i = 0; i < candidate_count; ++i) {
         const char* path = candidates[i];
+        if (!path || path[0] == 0) {
+            continue;
+        }
         if (access(path, X_OK) != 0) {
             continue;
         }
+#if !CONFIG_TTY
         clear_screen_before_handoff();
+#endif
         log_info("handoff to real init: %s", path);
         char* const argv[] = {
             const_cast<char*>(path),
@@ -1419,13 +1882,13 @@ int main() {
     }
     fix_core_fs_permissions();
 
-    mount_stock_support_partitions();
-    bool data_mounted = mount_android_partition("/dev/block/mmcblk0p57", "/data", false);
-    if (data_mounted) {
+    mount_configured_premounts();
+    if (is_mountpoint_ready("/data")) {
         mount_onux_dirs_if_available();
     } else {
         log_warn("/data mount failed, skip /data/onux dirs");
     }
+    start_onux_timed();
     expose_ramdisk_firmware();
 
     ensure_dir("/sbin", 0755);
@@ -1434,12 +1897,29 @@ int main() {
     ensure_dir("/system/lib", 0755);
     symlink_force("/lib/modules/4.9.193-perf", "/vendor/lib/modules");
     symlink_force("/lib/modules/4.9.193-perf", "/system/lib/modules");
-    install_busybox_applets();
+    install_busybox_shell_link();
     start_service_scripts();
+#if CONFIG_SU
     start_su_server();
+#else
+    log_info("CONFIG_SU disabled, skip built-in su server");
+#endif
 
     start_usb_stack();
     log_info("device: XTC Z8A msm8937 armv7");
+
+#if CONFIG_TTY
+    if (access("/system/bin/onux-fbcon", X_OK) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/system/bin/onux-fbcon", "onux-fbcon", nullptr);
+            _exit(1);
+        }
+        log_info("fbcon daemon pid=%d", pid);
+    }
+#else
+    log_info("CONFIG_TTY disabled, skip fbcon");
+#endif
 
     start_console_shell_if_available();
     try_exec_real_init();

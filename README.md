@@ -1,18 +1,21 @@
 # msm8937-xtc-onux-bootstrap
 
-Device-specific rescue initramfs bootstrap for the **XTC Z8A** (`msm8937`, armv7). The repository builds a minimal Android-side rescue environment as a `newc` cpio ramdisk, repacks it into the device's stock boot image, and exposes a kernel-console shell plus an optional RNDIS/ADB gadget for inspection and recovery.
+Device-specific early-userspace bootstrap for the **XTC Z8A** (`msm8937`,
+32-bit ARM). It builds a static custom `/init`, assembles a `newc` initramfs,
+and replaces the stock boot image ramdisk while retaining the stock kernel,
+DTB, command line, and boot-image metadata.
 
-This is **not** a generic platform core, a normal userspace, or a clean-room source tree. It is early-boot bootstrap work centered on a custom static `/init`, a hand-assembled minirootfs template, and a small set of PowerShell build/repack scripts.
+The resulting image is intended for temporary rescue/Linux bring-up with
+`fastboot boot`. It is not a generic Android ROM, a complete Alpine rootfs, or
+a replacement kernel tree.
 
-To avoid redistribution and licensing problems, this repo is intended to version only authored source, scripts, and text templates. The local `prebuilt/` input set and the binary-heavy `minirootfs` fs-layer are expected to be prepared by each user from their own device dump or from a separately distributed release bundle.
-
-## Target device profile
+## Device profile
 
 | Field | Value |
 | --- | --- |
 | Model | XTC Z8A |
-| SoC | `msm8937` |
-| ABI | `armeabi-v7a` |
+| SoC | `msm8937` / SDM429 family |
+| Userspace ABI | ARM EABI5, hard-float (`arm-linux-gnueabihf`) |
 | Kernel | `4.9.193-perf` |
 | Boot partition | `/dev/block/mmcblk0p32` |
 | Recovery partition | `/dev/block/mmcblk0p33` |
@@ -20,126 +23,188 @@ To avoid redistribution and licensing problems, this repo is intended to version
 | Vendor partition | `/dev/block/mmcblk0p36` |
 | Userdata partition | `/dev/block/mmcblk0p57` |
 
-## Prerequisites
+## Build environment
 
-- **PowerShell** for the build/repack scripts in `tools/`.
-- **WSL** with `arm-linux-gnueabihf-g++` available as root. `tools/build-minirootfs.ps1` invokes it directly to compile the static `/init`, `/system/bin/su`, and `/system/bin/wcnss-bootstrap`.
-- **`magiskboot.exe`** on `PATH`. Both build and repack flows depend on it.
-- A locally prepared `prebuilt/` tree containing device-derived boot inputs and third-party helper binaries.
-- A locally prepared `minirootfs` fs-layer containing the non-authored packaged files that are intentionally excluded from version control here.
+The Makefile must run under Linux. WSL is supported, but invoking `make` from
+PowerShell directly is not.
 
-## Prepare local inputs
+Required tools:
 
-This repo does not try to redistribute the full device-derived build inputs.
+- GNU Make, Python 3, `find`, `cpio`, `gzip`, and standard core utilities
+- `arm-linux-gnueabihf-g++` with static C++ runtime support
+- Magisk `magiskboot` for unpacking and repacking the stock boot image
+- `fastboot.exe` or a Linux `fastboot` for temporary device testing
 
-- `prebuilt/` should be populated locally with the stock `boot.img`, extracted ramdisk references, and any third-party or device-derived helper binaries required by `tools/build-minirootfs.ps1`.
-- The binary-heavy portion of `minirootfs/` should also be populated locally. That includes compiled outputs and packaged prebuilts such as `minirootfs/init`, `minirootfs/system/bin/{busybox,adbd,getprop,setprop,resetprop,ueventd,su,wcnss-bootstrap}`, and any packaged firmware files.
-- Only the authored text/config skeleton under `minirootfs/` is meant to live in git in this repo.
-- If you publish releases, ship the `prebuilt` bundle and fs-layer separately from the source repository.
+Always export the cross compiler. GNU Make has a built-in `CXX=g++`, so relying
+on the Makefile's conditional default can otherwise produce an x86-64 `/init`
+that the device rejects with `ENOEXEC (-8)`.
 
-## Build the minirootfs ramdisk
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\build-minirootfs.ps1
+```sh
+export CXX=arm-linux-gnueabihf-g++
+export MAGISKBOOT=/path/to/magiskboot
 ```
 
-Produces:
+On WSL, `MAGISKBOOT` may point to a Windows executable through `/mnt`, for
+example `/mnt/d/tools/magiskboot.exe`.
 
-- `out/minirootfs-z8a-armv7.cpio`
-- `out/minirootfs-z8a-armv7.cpio.gz`
-- rebuilt `minirootfs/init`, `minirootfs/system/bin/su`, `minirootfs/system/bin/wcnss-bootstrap`
+## Local inputs
 
-## Repack the boot image with the custom ramdisk
+Device-derived and third-party binary inputs are intentionally kept outside
+the source history. Prepare `prebuilt/` locally or obtain the matching bundle
+from a project release. The Makefile currently requires:
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\repack-minirootfs-boot.ps1
+```text
+prebuilt/
+├── boot.img
+├── busybox-armv7-static
+├── getprop
+├── resetprop
+├── setprop
+├── ueventd
+└── ramdisk/
+    ├── sbin/adbd
+    └── ueventd.rc
 ```
 
-Produces:
+The non-source minirootfs fs-layer must likewise be populated locally or from
+a separate release bundle. Extract it into `minirootfs/` without replacing the
+authored configuration and service scripts unless the bundle explicitly calls
+for that.
 
-- `out/new-boot.img`
+The Alpine/Onux rootfs is not embedded in the boot image. Put its directories
+under the configured device-side mount path, `/data/onux` by default:
 
-## Rebuild only the custom `/init`
-
-The build script compiles `minirootfs-src/init.cpp` into `minirootfs/init` via WSL. Use this when iterating on early userspace behavior without changing packaging logic:
-
-```powershell
-wsl -u root bash -lc "arm-linux-gnueabihf-g++ -static -Os -s -fno-exceptions -fno-rtti -o '/mnt/d/nd07-onux-kernel/minirootfs/init' '/mnt/d/nd07-onux-kernel/minirootfs-src/init.cpp'"
+```text
+/data/onux/{bin,sbin,etc,opt,lib,usr,var,root,home}
 ```
 
-## Flash after verifying the output image
+At boot these directories are bind-mounted onto their corresponding root
+paths. A different base directory can be selected with `CONFIG_MOUNT_DIR`.
+
+## Configure
+
+Generate the default configuration and optionally edit it:
+
+```sh
+make defconfig
+make menuconfig
+```
+
+Configuration is stored in `.config` and converted to
+`include/generated/autoconf.h` during the build.
+
+| Option | Purpose |
+| --- | --- |
+| `CONFIG_SU` | Install and start the built-in root command service |
+| `CONFIG_PREMOUNT` | Define ordered early partition mounts |
+| `CONFIG_MOUNT` | Enable Onux/Alpine bind mounts |
+| `CONFIG_MOUNT_DIR` | Set the device-side rootfs base directory |
+| `CONFIG_TIMED` | Restore and persist the Android-style RTC offset |
+| `CONFIG_INIT` | Set the real-init handoff search order; empty disables handoff |
+
+`CONFIG_PREMOUNT` is a semicolon-separated list using this syntax:
+
+```text
+mount,<ro|rw>,<source>,<target>[,<fstype>[,<options>]]
+```
+
+The default mounts firmware and DSP read-only, then mounts persist and userdata
+read-write. Do not quote individual entries inside `.config`; the complete
+value is already a Kconfig string.
+
+## Build and package
+
+Build the binaries only:
+
+```sh
+make
+```
+
+Build, install the generated binaries into the minirootfs, create the cpio,
+and repack the stock boot image:
+
+```sh
+make install
+```
+
+If the compiler or build flags changed, force a full rebuild so stale host
+binaries are not reused:
+
+```sh
+make -B install
+```
+
+Important outputs:
+
+```text
+out/build/init
+out/build/su
+out/build/wcnss-bootstrap
+out/minirootfs-z8a-armv7.cpio
+out/minirootfs-z8a-armv7.cpio.gz
+out/new-boot.img
+```
+
+Confirm the PID 1 binary before booting:
+
+```sh
+file out/build/init minirootfs/init
+```
+
+Both files must report a 32-bit ARM executable, not x86-64.
+
+## Temporary boot
+
+Boot the generated image without writing either boot slot or partition:
 
 ```powershell
-adb push .\out\new-boot.img /data/local/tmp/
-adb shell su -c 'dd if=/data/local/tmp/new-boot.img of=/dev/block/mmcblk0p32'
+fastboot.exe boot out/new-boot.img
 ```
+
+This project does not recommend flashing while bring-up is in progress. Keep a
+known-good stock boot image available and inspect `kdmesg` after any panic.
+
+## Runtime flow
+
+The custom static `/init` remains PID 1 until it optionally hands off to the
+configured Linux init. Its main sequence is:
+
+1. Mount `devtmpfs`, `proc`, `sysfs`, `selinuxfs`, `/tmp`, `/run`, and `devpts`.
+2. Create essential device nodes, start the vendor `ueventd`, and repair core
+   `/dev`, `/proc`, and `/sys` permissions.
+3. Execute `CONFIG_PREMOUNT`, including the `/data` and `/persist` mounts.
+4. Bind the configured Onux rootfs directories onto `/bin`, `/sbin`, `/etc`,
+   `/opt`, `/lib`, `/usr`, `/var`, `/root`, and `/home`.
+5. Restore wall time from the PM660 RTC plus the persisted Android/Onux offset.
+6. Create `/system/bin/sh -> /system/bin/busybox`, then start all executable or
+   shell service hooks in `/service.d` asynchronously.
+7. Start the optional SU service, RNDIS networking, FunctionFS ADB, DHCP, a TCP
+   shell on port `2323`, and a local serial-console shell.
+8. Try the comma-separated paths in `CONFIG_INIT`; if none can execute, keep
+   the bootstrap init alive.
+
+The adbd binary expects `/system/bin/sh`. The bootstrap creates only this one
+BusyBox link; it does not populate `/system/bin` with every BusyBox applet.
 
 ## Repository layout
 
-```
+```text
 .
-├── minirootfs-src/        Authored C++ source for the rescue PID 1 and helpers
-│   ├── init.cpp           Custom static init replacement (becomes /init)
-│   ├── su.cpp             /system/bin/su helper
-│   └── wcnss-bootstrap.cpp  /system/bin/wcnss-bootstrap helper
-├── minirootfs/            Local ramdisk fs-layer workspace
-│   ├── default.prop       Authored template kept in git
-│   ├── ueventd.rc         Authored template kept in git
-│   ├── etc/               Authored config kept in git
-│   ├── sbin/              Empty mountpoint reserved for `/data/onux/sbin`
-│   ├── service.d/         Authored boot hooks kept in git
-│   └── system/bin/        Mixed local fs-layer content; only selected scripts are kept in git
-├── prebuilt/              Local-only device-derived and third-party input bundle
-├── tools/
-│   ├── build-minirootfs.ps1     Assembles minirootfs, compiles /init, writes newc cpio
-│   └── repack-minirootfs-boot.ps1  Swaps ramdisk into stock boot image
-├── out/                   Generated output tree (not version controlled)
-├── CLAUDE.md              Agent-facing repo guide
-└── README.md              This file
+├── Kconfig                 Bootstrap configuration definitions
+├── Makefile                Linux-only build, install, cpio, and boot repack
+├── scripts/kconfig/        Small Kconfig-compatible configuration frontend
+├── minirootfs-src/         C++ sources for init, su, and WCNSS bootstrap
+├── minirootfs/             Authored skeleton plus local fs-layer workspace
+├── prebuilt/               Local device/third-party inputs, ignored by Git
+├── include/                Generated configuration headers, ignored by Git
+└── out/                    Disposable build and repack output, ignored by Git
 ```
 
-## Runtime model inside the ramdisk
+The root `Makefile` is the only supported build and packaging entrypoint.
 
-`minirootfs-src/init.cpp` is a custom static init replacement, not a wrapper around Android init. Its startup flow is:
+## Licensing
 
-1. Set up a minimal environment and attach stdio to `ttyMSM0`/console.
-2. Mount `devtmpfs`, `proc`, `sysfs`, `selinuxfs`, `/tmp`, and `/run`.
-3. Create essential device nodes manually, launch `/system/bin/ueventd`, and repair core `/dev`, `/proc`, and `/sys` permissions.
-4. Wait for key nodes such as `/dev/block/mmcblk0p57` and `/dev/ttyMSM0`.
-5. Mount stock support partitions, then mount userdata at `/data`.
-6. Bind `/data/onux/{bin,sbin,etc,opt,lib,usr,var,root,home}` onto the live rootfs when present.
-7. Expose packaged firmware, install BusyBox applet symlinks in `/system/bin`, and start `service.d` plus the `su` server.
-8. Start the USB gadget stack that combines RNDIS networking with FunctionFS ADB when available.
-9. Start an interactive BusyBox shell on `ttyMSM0`, then hand off to `/sbin/init`, `/bin/init`, or `/system/bin/init` if one exists.
-
-### USB and shell access
-
-The rescue environment does not rely on Android framework services. Instead, `init.cpp` configures configfs directly:
-
-- creates `rndis.rndis` and `ffs.adb` gadget functions
-- starts `/system/bin/adbd` manually
-- binds the gadget controller from kernel cmdline or defaults to `msm_hsusb`
-- assigns `192.168.7.2/24` to `rndis0` and `usb0`
-- starts BusyBox `udhcpd`
-- exposes a raw BusyBox interactive shell on TCP port `2323`
-
-If ADB is failing, inspect this path first: gadget setup, FunctionFS endpoint readiness, and the manually launched `/system/bin/adbd` process are all owned by `init.cpp`, not Android init rc files.
-
-## Redistribution and licensing
-
-This project is licensed under the **GNU General Public License v3**. See `LICENSE` for the full text.
-
-However, the working tree relies on device-derived and third-party materials that carry their own licensing and redistribution constraints. Before any broad redistribution:
-
-- **`prebuilt/`** is intentionally ignored by git in this repo. Users should source and review those materials themselves, or obtain them from a separate release bundle that is handled outside the source repository.
-- **The binary-heavy `minirootfs` fs-layer** is also intentionally excluded from git here. Only the authored text/config skeleton is versioned. Users should populate packaged binaries, firmware, and other non-source files locally or from a separate release bundle.
-- **`out/`** is disposable generated output and is excluded from version control.
-
-## Validation
-
-There is no dedicated lint or automated test suite in this repo. Validation is primarily:
-
-1. rebuild the ramdisk
-2. repack the boot image if needed
-3. inspect produced files in `out/`
-4. boot/flash on the target device and verify console, ADB, and RNDIS behavior
+Authored project code is licensed under the GNU General Public License v3; see
+`LICENSE`. Stock boot images, firmware, Android binaries, BusyBox builds, and
+other local fs-layer files retain their own licenses. Review those terms before
+creating or publishing a separate prebuilt/fs-layer release bundle.
