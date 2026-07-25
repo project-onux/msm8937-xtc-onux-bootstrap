@@ -196,13 +196,11 @@ BusyBox link; it does not populate `/system/bin` with every BusyBox applet.
 ├── minirootfs-src/         C++ sources for init, su, and WCNSS bootstrap
 ├── minirootfs/             Authored skeleton plus local fs-layer workspace
 ├── prebuilt/               Local device/third-party inputs, ignored by Git
-├── tools/                  Legacy PowerShell bring-up helpers
 ├── include/                Generated configuration headers, ignored by Git
 └── out/                    Disposable build and repack output, ignored by Git
 ```
 
-The PowerShell scripts under `tools/` are retained for historical bring-up and
-comparison. The supported build path is the root Makefile.
+The root `Makefile` is the only supported build and packaging entrypoint.
 
 ## Licensing
 
